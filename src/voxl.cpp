@@ -39,115 +39,154 @@ void vx_init_octree(struct vx_octree *octree) {
     octree->root->valid_masks = 0;
 }
 
-uint32_t vx_ray_cast(struct vx_octree *octree, VecF ray_origin, VecF ray_direction) {
-    VecF box = Zero(df);
-    MaskF ray_sign = ray_direction >= Zero(df);
-    VecF half_size = Set(df, 0.5f);
-    MaskF moctant = ray_origin > (box + half_size);
+uint32_t vx_ray_cast(const struct vx_octree *octree,
+                     float ox, float oy, float oz,
+                     float dx, float dy, float dz) {
+    const struct vx_node * const root = octree->root;
+    float bx = 0.0f, by = 0.0f, bz = 0.0f;
+    float half_size = 0.5f;
+
+    const uint8_t sign_x = dx >= 0.0f ? 1u : 0u;
+    const uint8_t sign_y = dy >= 0.0f ? 1u : 0u;
+    const uint8_t sign_z = dz >= 0.0f ? 1u : 0u;
+    const uint8_t ray_sign_bits = (uint8_t) (sign_x | (sign_y << 1) | (sign_z << 2));
+
+    uint8_t oct = (uint8_t) ((ox > 0.5f ? 1u : 0u) |
+                             (oy > 0.5f ? 2u : 0u) |
+                             (oz > 0.5f ? 4u : 0u));
 
     // The potential X, Y and Z-planes that the ray will collide with next.
-    VecF planes = IfThenElseZero(moctant, half_size) + IfThenElseZero(ray_sign, half_size) + box;
+    float px = ((oct & 1u) ? half_size : 0.0f) + (sign_x ? half_size : 0.0f);
+    float py = ((oct & 2u) ? half_size : 0.0f) + (sign_y ? half_size : 0.0f);
+    float pz = ((oct & 4u) ? half_size : 0.0f) + (sign_z ? half_size : 0.0f);
 
     // Stacks to keep track of nodes during traversal of the octree.
-    struct vx_node *node_stack[MAX_DETAIL_LEVEL];
-    uint64_t octant_stack[MAX_DETAIL_LEVEL];
+    const struct vx_node *node_stack[MAX_DETAIL_LEVEL];
+    uint8_t octant_stack[MAX_DETAIL_LEVEL];
     int stack_pos = 0;
 
-    node_stack[0] = octree->root;
-
-    // What octant are we in?
-    StoreMaskBits(df, moctant, (uint8_t *) octant_stack);
-
-    MaskF mask[3];
-    {
-        uint64_t tmp;
-        mask[0] = LoadMaskBits(df, (uint8_t *) &(tmp = 1));
-        mask[1] = LoadMaskBits(df, (uint8_t *) &(tmp = 2));
-        mask[2] = LoadMaskBits(df, (uint8_t *) &(tmp = 4));
-    }
+    node_stack[0] = root;
+    octant_stack[0] = oct;
 
     while (stack_pos >= 0) {
+        const struct vx_node *cur = node_stack[stack_pos];
+        const uint8_t oct_cur = octant_stack[stack_pos];
+        const uint8_t oct_bit = (uint8_t) (1u << oct_cur);
+
         // Have we reached a child?
-        if (node_stack[stack_pos]->valid_masks & (1 << octant_stack[stack_pos])) {
+        if (cur->valid_masks & oct_bit) {
+            const uint32_t child_idx = cur->child_pointers[oct_cur];
             // Is this child a voxel?
-            if (node_stack[stack_pos]->leaf_mask & (1 << octant_stack[stack_pos])) {
-                struct vx_voxel *voxel = (struct vx_voxel *) &octree->root[node_stack[stack_pos]->child_pointers[octant_stack[stack_pos]]];
+            if (cur->leaf_mask & oct_bit) {
+                const struct vx_voxel *voxel = (const struct vx_voxel *) &root[child_idx];
 
                 // The direction of the directional light source.
-                float light[3] = {-0.039030f, -0.866792f, 0.497139f};
+                static constexpr float light[3] = {-0.039030f, -0.866792f, 0.497139f};
 
                 float brightness = acosf(
                         (voxel->normals[0] / 128.0f) * light[0] +
                         (voxel->normals[1] / 128.0f) * light[1] +
                         (voxel->normals[2] / 128.0f) * light[2]) / M_PI;
 
-                return ((unsigned int) (voxel->colors[1] * brightness) << 16) |
-                       ((unsigned int) (voxel->colors[1] * brightness) << 8) |
-                       (unsigned int) (voxel->colors[0] * brightness);
+                unsigned int c1 = (unsigned int) (voxel->colors[1] * brightness);
+                unsigned int c0 = (unsigned int) (voxel->colors[0] * brightness);
+                return (c1 << 16) | (c1 << 8) | c0;
             }
 
             // This was a node, push it to the stack.
-            node_stack[stack_pos + 1] = &octree->root[node_stack[stack_pos]->child_pointers[octant_stack[stack_pos]]];
-
-            box = box + IfThenElseZero(moctant, half_size);
-
-            half_size = half_size * Set(df, 0.5f);
-
             ++stack_pos;
+            node_stack[stack_pos] = &root[child_idx];
 
-            moctant = ray_origin > box + half_size;
-            StoreMaskBits(df, moctant, (uint8_t *) &octant_stack[stack_pos]);
+            bx += (oct_cur & 1u) ? half_size : 0.0f;
+            by += (oct_cur & 2u) ? half_size : 0.0f;
+            bz += (oct_cur & 4u) ? half_size : 0.0f;
 
-            planes = IfThenElseZero(moctant, half_size) + IfThenElseZero(ray_sign, half_size) + box;
+            half_size *= 0.5f;
+
+            uint8_t next_oct = (uint8_t) ((ox > bx + half_size ? 1u : 0u) |
+                                          (oy > by + half_size ? 2u : 0u) |
+                                          (oz > bz + half_size ? 4u : 0u));
+            octant_stack[stack_pos] = next_oct;
+
+            px = ((next_oct & 1u) ? half_size : 0.0f) + (sign_x ? half_size : 0.0f) + bx;
+            py = ((next_oct & 2u) ? half_size : 0.0f) + (sign_y ? half_size : 0.0f) + by;
+            pz = ((next_oct & 4u) ? half_size : 0.0f) + (sign_z ? half_size : 0.0f) + bz;
 
             continue;
         }
 
         // Calculate intersection t values.
-        float t[4];
-        Store((planes - ray_origin) / ray_direction, df, t);
+        const float tx = (px - ox) / dx;
+        const float ty = (py - oy) / dy;
+        const float tz = (pz - oz) / dz;
 
         // What plane will the ray intersect with first?
-        const int intersection_plane = t[0] < t[1] ? (t[0] < t[2] ? 0 : 2) : (t[1] < t[2] ? 1 : 2);
-        uint64_t dir_sign = 0;
-        StoreMaskBits(df, ray_sign, (uint8_t *) &dir_sign);
-        dir_sign = (dir_sign >> intersection_plane) & 1;
+        int intersection_plane;
+        float t_hit;
+        if (tx < ty) {
+            if (tx < tz) {
+                intersection_plane = 0;
+                t_hit = tx;
+            } else {
+                intersection_plane = 2;
+                t_hit = tz;
+            }
+        } else {
+            if (ty < tz) {
+                intersection_plane = 1;
+                t_hit = ty;
+            } else {
+                intersection_plane = 2;
+                t_hit = tz;
+            }
+        }
 
-        ray_origin = ray_origin + Set(df, t[intersection_plane]) * ray_direction;
+        const uint8_t dir_sign = (uint8_t) ((ray_sign_bits >> intersection_plane) & 1u);
+
+        ox += t_hit * dx;
+        oy += t_hit * dy;
+        oz += t_hit * dz;
 
         // Check if the ray left the node.
-        if ((octant_stack[stack_pos] & (1 << intersection_plane)) >> intersection_plane == dir_sign) {
+        if (((oct_cur >> intersection_plane) & 1u) == dir_sign) {
             // Pop all nodes that the ray left.
             do {
                 --stack_pos;
+                if (stack_pos < 0)
+                    return 0xFF000000;
 
-                half_size = half_size * Set(df, 2.0f);
+                half_size *= 2.0f;
 
-                moctant = LoadMaskBits(df, (uint8_t *) &octant_stack[stack_pos]);
-
-                box = box - IfThenElseZero(moctant, half_size);
-            } while (stack_pos >= 0 && (((octant_stack[stack_pos] >> intersection_plane) & 1) == dir_sign));
+                uint8_t parent_oct = octant_stack[stack_pos];
+                bx -= (parent_oct & 1u) ? half_size : 0.0f;
+                by -= (parent_oct & 2u) ? half_size : 0.0f;
+                bz -= (parent_oct & 4u) ? half_size : 0.0f;
+            } while (((octant_stack[stack_pos] >> intersection_plane) & 1u) == dir_sign);
 
             // Update octant.
-            octant_stack[stack_pos] &= ~(1 << intersection_plane);
-            octant_stack[stack_pos] |= dir_sign << intersection_plane;
+            uint8_t updated_oct = (uint8_t) ((octant_stack[stack_pos] & ~(1u << intersection_plane)) |
+                                             (dir_sign << intersection_plane));
+            octant_stack[stack_pos] = updated_oct;
 
-            moctant = LoadMaskBits(df, (uint8_t *) &octant_stack[stack_pos]);
-
-            planes = IfThenElseZero(moctant, half_size) + IfThenElseZero(ray_sign, half_size) + box;
+            px = ((updated_oct & 1u) ? half_size : 0.0f) + (sign_x ? half_size : 0.0f) + bx;
+            py = ((updated_oct & 2u) ? half_size : 0.0f) + (sign_y ? half_size : 0.0f) + by;
+            pz = ((updated_oct & 4u) ? half_size : 0.0f) + (sign_z ? half_size : 0.0f) + bz;
 
             continue;
         }
 
         // Update octant.
-        octant_stack[stack_pos] &= ~(1 << intersection_plane);
-        octant_stack[stack_pos] |= dir_sign << intersection_plane;
-
-        moctant = LoadMaskBits(df, (uint8_t *) &octant_stack[stack_pos]);
+        octant_stack[stack_pos] = (uint8_t) ((oct_cur & ~(1u << intersection_plane)) |
+                                             (dir_sign << intersection_plane));
 
         // Move the plane that the ray hit.
-        planes = dir_sign ? planes + IfThenElseZero(mask[intersection_plane], half_size)
-                          : planes - IfThenElseZero(mask[intersection_plane], half_size);
+        const float step = dir_sign ? half_size : -half_size;
+        if (intersection_plane == 0)
+            px += step;
+        else if (intersection_plane == 1)
+            py += step;
+        else
+            pz += step;
     }
 
     // The ray didn't hit any voxel.
@@ -185,34 +224,28 @@ void *vx_render_row(void *render_context) {
     float y_factor = (rc->camera->tan_fov / (rc->camera->resolution[1] / 2)) *
                      ((float) rc->camera->resolution[1] / rc->camera->resolution[0]);
 
-    float ray_origin[4];
-    ray_origin[0] = rc->camera->position[0]; // - sina * 0.4f;
-    ray_origin[1] = rc->camera->position[1];
-    ray_origin[2] = rc->camera->position[2]; // - cosa * 0.4f;
-    ray_origin[3] = 0;
+    const int res_x = rc->camera->resolution[0];
+    const int res_y = rc->camera->resolution[1];
+    const int half_res_x = res_x / 2;
+    const int half_res_y = res_y / 2;
 
-    for (int32_t y = (rc->current_row)++; y < rc->camera->resolution[1]; y = (rc->current_row)++) {
-        for (int x = 0; x < rc->camera->resolution[0]; ++x) {
-            float ray_direction[4];
+    const float ox = rc->camera->position[0];
+    const float oy = rc->camera->position[1];
+    const float oz = rc->camera->position[2];
 
-            {
-                float rx = ((float) (x - rc->camera->resolution[0] / 2)) * x_factor;
-                float ry = ((float) (y - rc->camera->resolution[1] / 2)) * y_factor;
-                float rz = 1.0f; // This gives a rectilinear perspective.
-                // float rz = 2.0f * cosf(0.5f * sqrtf(rx * rx + ry * ry)); // This gives a fisheye perspective.
+    for (int32_t y = (rc->current_row)++; y < res_y; y = (rc->current_row)++) {
+        const float ry = ((float) (y - half_res_y)) * y_factor;
+        const float rz = 1.0f;
+        uint32_t *row_buf = rc->buffer + y * res_x;
 
-                // Rotate the ray around the rotation vector.
-                ray_direction[0] = rv[0] * (rv[0] * rx + rv[1] * ry + rv[2] * rz) * (1 - cosa) + rx * cosa +
-                                   (-rv[2] * ry + rv[1] * rz) * sina;
-                ray_direction[1] = rv[1] * (rv[0] * rx + rv[1] * ry + rv[2] * rz) * (1 - cosa) + ry * cosa +
-                                   (rv[2] * rx + rv[0] * rz) * sina;
-                ray_direction[2] = rv[2] * (rv[0] * rx + rv[1] * ry + rv[2] * rz) * (1 - cosa) + rz * cosa +
-                                   (-rv[1] * rx + rv[0] * ry) * sina;
-            }
+        for (int x = 0; x < res_x; ++x) {
+            const float rx = ((float) (x - half_res_x)) * x_factor;
+            const float dot = rv[0] * rx + rv[1] * ry + rv[2] * rz;
+            const float dx = rv[0] * dot * (1 - cosa) + rx * cosa + (-rv[2] * ry + rv[1] * rz) * sina;
+            const float dy = rv[1] * dot * (1 - cosa) + ry * cosa + (rv[2] * rx + rv[0] * rz) * sina;
+            const float dz = rv[2] * dot * (1 - cosa) + rz * cosa + (-rv[1] * rx + rv[0] * ry) * sina;
 
-            uint32_t color = vx_ray_cast(rc->octree, Load(df, ray_origin), Load(df, ray_direction));
-
-            rc->buffer[y * rc->camera->resolution[0] + x] = color;
+            row_buf[x] = vx_ray_cast(rc->octree, ox, oy, oz, dx, dy, dz);
         }
     }
 
@@ -240,21 +273,50 @@ uint32_t vx_append_to_octree(struct vx_octree *octree, void *data, int size) {
 
 void vx_get_parent(
         struct vx_octree *octree, struct vx_node **parent, int *index, float x, float y, float z, int detail) {
+    if (detail <= 0)
+        return;
+
     uint32_t node = 0;
+
+    if (detail <= 21) {
+        uint64_t morton = vx_morton_path_64(x, y, z, detail);
+
+        for (int i = detail - 1; i > 0; --i) {
+            int octant = (int) ((morton >> (3 * i)) & 7u);
+            uint8_t bit = (uint8_t) (1u << octant);
+            if (octree->root[node].valid_masks & bit) {
+                node = octree->root[node].child_pointers[octant];
+            } else {
+                struct vx_node new_node;
+                new_node.leaf_mask = 0;
+                new_node.valid_masks = 0;
+
+                uint32_t pointer = vx_append_to_octree(octree, &new_node, 1);
+                octree->root[node].child_pointers[octant] = pointer;
+                octree->root[node].valid_masks |= bit;
+                node = pointer;
+            }
+        }
+
+        *parent = &octree->root[node];
+        *index = (int) (morton & 7u);
+        return;
+    }
 
     float mid_point[3] = {0.5f, 0.5f, 0.5f};
     float node_size = 0.5f;
 
     for (int i = detail - 1; i >= 0; --i) {
-        int octant = x > mid_point[0] ? 1 : 0;
-        octant |= y > mid_point[1] ? 2 : 0;
-        octant |= z > mid_point[2] ? 4 : 0;
+        int bx = x > mid_point[0] ? 1 : 0;
+        int by = y > mid_point[1] ? 1 : 0;
+        int bz = z > mid_point[2] ? 1 : 0;
+        int octant = bx | (by << 1) | (bz << 2);
 
         node_size *= 0.5f;
 
-        mid_point[0] += x > mid_point[0] ? node_size : -node_size;
-        mid_point[1] += y > mid_point[1] ? node_size : -node_size;
-        mid_point[2] += z > mid_point[2] ? node_size : -node_size;
+        mid_point[0] += bx ? node_size : -node_size;
+        mid_point[1] += by ? node_size : -node_size;
+        mid_point[2] += bz ? node_size : -node_size;
 
         if (i == 0) {
             // We found the parent of the node or voxel we wanted.

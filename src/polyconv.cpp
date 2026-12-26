@@ -61,7 +61,43 @@ vx_error vx_load_image(char *file_name, struct vx_image *image) {
 }
 
 struct vx_voxel *vx_get_octree_voxel(struct vx_octree *octree, float x, float y, float z, int detail) {
+    if (detail <= 0)
+        return NULL;
+
     uint32_t node = 0;
+
+    if (detail <= 21) {
+        uint64_t morton = vx_morton_path_64(x, y, z, detail);
+
+        for (int i = detail - 1; i > 0; --i) {
+            int octant = (int) ((morton >> (3 * i)) & 7u);
+            uint8_t bit = (uint8_t) (1u << octant);
+            if (octree->root[node].valid_masks & bit) {
+                node = octree->root[node].child_pointers[octant];
+            } else {
+                struct vx_node new_node;
+                new_node.leaf_mask = 0;
+                new_node.valid_masks = 0;
+
+                uint32_t pointer = vx_append_to_octree(octree, &new_node, 1);
+                octree->root[node].child_pointers[octant] = pointer;
+                octree->root[node].valid_masks |= bit;
+                node = pointer;
+            }
+        }
+
+        int octant = (int) (morton & 7u);
+        uint8_t bit = (uint8_t) (1u << octant);
+        if ((octree->root[node].valid_masks & bit) && (octree->root[node].leaf_mask & bit)) {
+            return (struct vx_voxel *) &octree->root[octree->root[node].child_pointers[octant]];
+        }
+        struct vx_voxel new_voxel;
+        uint32_t pointer = vx_append_to_octree(octree, &new_voxel, 1);
+        octree->root[node].valid_masks |= bit;
+        octree->root[node].leaf_mask |= bit;
+        octree->root[node].child_pointers[octant] = pointer;
+        return (struct vx_voxel *) &octree->root[pointer];
+    }
 
     float mid_point[3] = {0.5f, 0.5f, 0.5f};
     float node_size = 0.5f;
@@ -69,18 +105,18 @@ struct vx_voxel *vx_get_octree_voxel(struct vx_octree *octree, float x, float y,
     struct vx_voxel *voxel = NULL;
 
     for (int i = detail - 1; i >= 0; --i) {
-        int octant = x > mid_point[0] ? 1 : 0;
-        octant |= y > mid_point[1] ? 2 : 0;
-        octant |= z > mid_point[2] ? 4 : 0;
+        int bx = x > mid_point[0] ? 1 : 0;
+        int by = y > mid_point[1] ? 1 : 0;
+        int bz = z > mid_point[2] ? 1 : 0;
+        int octant = bx | (by << 1) | (bz << 2);
 
         node_size *= 0.5f;
 
-        mid_point[0] += x > mid_point[0] ? node_size : -node_size;
-        mid_point[1] += y > mid_point[1] ? node_size : -node_size;
-        mid_point[2] += z > mid_point[2] ? node_size : -node_size;
+        mid_point[0] += bx ? node_size : -node_size;
+        mid_point[1] += by ? node_size : -node_size;
+        mid_point[2] += bz ? node_size : -node_size;
 
         if (i == 0) {
-            // The final level contains a voxel.
             if (octree->root[node].valid_masks & (1 << octant) && octree->root[node].leaf_mask & (1 << octant)) {
                 voxel = (struct vx_voxel *) &octree->root[octree->root[node].child_pointers[octant]];
             } else {
@@ -92,7 +128,6 @@ struct vx_voxel *vx_get_octree_voxel(struct vx_octree *octree, float x, float y,
                 voxel = (struct vx_voxel *) &octree->root[pointer];
             }
         } else {
-            // This level contains a node.
             if (octree->root[node].valid_masks & (1 << octant)) {
                 node = octree->root[node].child_pointers[octant];
             } else {
